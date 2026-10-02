@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.JarvisMobile" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/jarvis_primary</item>
+        <item name="colorPrimaryDark">@color/jarvis_primary_dark</item>
+        <item name="colorAccent">@color/jarvis_accent</item>
+        <item name="android:windowBackground">@color/jarvis_background</item>
+        <item name="android:statusBarColor">@color/jarvis_primary</item>
+    </style>
+</resources>

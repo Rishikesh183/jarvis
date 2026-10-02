@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Jarvis Mobile</string>
+    <string name="accessibility_service_description">Lets Jarvis open apps and interact with the screen on voice command.</string>
+</resources>

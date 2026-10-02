@@ -1,0 +1,38 @@
+{
+  "token": "CHANGE-ME",
+  "port": 8765,
+  "roots": [
+    "C:/Users/YOU/Downloads",
+    "C:/Users/YOU/projects"
+  ],
+  "claude_command": "claude",
+  "browser_command": "chrome",
+  "tasks": {
+    "tests": {
+      "command": "npm test",
+      "cwd": "C:/Users/RishiPreetham/Downloads/personal"
+    },
+    "build the app": {
+      "command": "gradlew.bat assembleDebug",
+      "cwd": "C:/Users/RishiPreetham/Downloads/personal/mobile"
+    },
+    "git log": {
+      "command": "git log --oneline -10",
+      "cwd": "C:/Users/RishiPreetham/Downloads/personal"
+    }
+  },
+  "codex_command": "codex",
+  "codex_exec_args": [
+    "exec",
+    "-s",
+    "workspace-write",
+    "--skip-git-repo-check"
+  ],
+  "allow_force_push": false,
+  "claude_print_args": [
+    "-p",
+    "--permission-mode",
+    "acceptEdits"
+  ],
+  "agent_timeout_s": 1800
+}

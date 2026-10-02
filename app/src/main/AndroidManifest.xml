@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Used only to match a misheard spoken name against real contact
+         names before searching for it; nothing is uploaded anywhere. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- Reading whether Wi-Fi/Bluetooth are currently on, so a Quick
+         Settings tile is never toggled the wrong way. The SETTERS are gone
+         for normal apps (setWifiEnabled is a no-op from Android 10,
+         BluetoothAdapter.enable() from API 33) - only the readers remain,
+         which is exactly what these two grant. -->
+    <!-- Hands an alarm to whichever clock app the phone uses. Install-time
+         and unprompted: it can only ask another app to set an alarm. -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
+    <!-- Sending a text with no UI in the way. Requested at runtime, and
+         every send is read back and confirmed out loud first — this one
+         reaches another person's phone with no undo. -->
+    <uses-permission android:name="android.permission.SEND_SMS" />
+
+    <!-- Waking the phone at an exact moment for a scheduled task. On
+         Android 12+ the user grants this under "Alarms & reminders"; without
+         it the alarm still fires, but doze can hold it back by minutes. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+
+    <!-- Android wipes every alarm on reboot, so scheduled tasks have to be
+         re-armed once the phone comes back up. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- The short-lived foreground service that runs a due task. Not the
+         microphone type: Android 14 blocks starting a mic service from the
+         background, which is exactly the situation an alarm creates. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SHORT_SERVICE" />
+
+    <!-- Discovery broadcasts. CHANGE_WIFI_MULTICAST_STATE is what lets the
+         phone hold a multicast lock; without it Android drops the replies
+         while the wifi chip is dozing and nothing is ever found. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+
+    <!-- Android 11+ package visibility: apps invisible to us unless declared
+         here, even if genuinely installed (getLaunchIntentForPackage returns
+         null otherwise) — must match KnownApps.kt's KNOWN_APPS. -->
+    <queries>
+        <!-- Makes every launchable app visible to queryIntentActivities,
+             which is what lets "open <anything>" work for apps that aren't
+             listed below. Declaring the intent is required: launcher
+             queries are NOT automatically exempt from Android 11+ package
+             visibility, so without this the lookup silently returns an
+             empty list and every unknown app looks "not installed". -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+
+        <!-- So the clock and calendar apps are visible to these intents
+             under Android 11+ package visibility. -->
+        <!-- So mail apps are visible to the mailto: draft intent. -->
+        <intent>
+            <action android:name="android.intent.action.SENDTO" />
+            <data android:scheme="mailto" />
+        </intent>
+
+        <intent>
+            <action android:name="android.intent.action.SET_ALARM" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SET_TIMER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.INSERT" />
+            <data android:mimeType="vnd.android.cursor.dir/event" />
+        </intent>
+
+        <package android:name="com.whatsapp" />
+        <package android:name="com.google.android.gm" />
+        <package android:name="com.google.android.calendar" />
+        <package android:name="com.google.android.apps.tachyon" />
+        <package android:name="com.android.chrome" />
+        <package android:name="com.google.android.youtube" />
+        <package android:name="com.instagram.android" />
+        <package android:name="com.google.android.apps.messaging" />
+        <package android:name="com.samsung.android.dialer" />
+        <package android:name="com.samsung.android.app.contacts" />
+        <package android:name="com.sec.android.app.camera" />
+        <package android:name="com.sec.android.gallery3d" />
+        <package android:name="com.android.settings" />
+        <package android:name="com.google.android.apps.maps" />
+        <package android:name="com.spotify.music" />
+        <package android:name="com.samsung.android.app.notes" />
+        <package android:name="com.sec.android.app.voicenote" />
+    </queries>
+
+    <!-- The laptop agent is plain HTTP on the local network, and Android
+         blocks cleartext by default, so without this the request fails
+         silently with no useful error. Acceptable for a LAN address on a
+         network you trust; when this moves to a tunnel or Tailscale it
+         becomes HTTPS and this can come back out. -->
+    <application
+        android:usesCleartextTraffic="true"
+        android:allowBackup="true"
+        android:label="Jarvis Mobile"
+        android:theme="@style/Theme.JarvisMobile">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".ListenerService"
+            android:foregroundServiceType="microphone"
+            android:exported="false" />
+
+        <!-- Enabled by the user under Settings > Notification access;
+             BIND_NOTIFICATION_LISTENER_SERVICE is what lets the system bind
+             to it, and is held by the system, not requested by us. -->
+        <service
+            android:name=".TaskRunnerService"
+            android:foregroundServiceType="shortService"
+            android:exported="false" />
+
+        <!-- Fired by our own PendingIntent only, so nothing outside the app
+             needs to reach it. -->
+        <receiver
+            android:name=".TaskAlarmReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
+
+        <service
+            android:name=".JarvisNotificationListener"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".CommandAccessibilityService"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+    </application>
+
+</manifest>

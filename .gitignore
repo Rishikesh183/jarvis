@@ -1,0 +1,26 @@
+# Secrets. These are the reason this file exists — local.properties holds
+# the Groq and Replicate keys and the phone's unlock PIN, and the agent
+# config holds the token that lets a phone drive this laptop. Nothing in
+# here should ever reach a remote, least of all a public one.
+local.properties
+laptop-agent/agent.config.json
+.env
+*.keystore
+*.jks
+
+# Build output
+build/
+.gradle/
+*.apk
+*.aab
+local.gradle
+
+# IDE
+.idea/
+*.iml
+.kotlin/
+captures/
+
+# Python
+__pycache__/
+*.pyc
