@@ -25,6 +25,7 @@
          every send is read back and confirmed out loud first — this one
          reaches another person's phone with no undo. -->
     <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
     <!-- Waking the phone at an exact moment for a scheduled task. On
          Android 12+ the user grants this under "Alarms & reminders"; without
@@ -108,6 +109,7 @@
          network you trust; when this moves to a tunnel or Tailscale it
          becomes HTTPS and this can come back out. -->
     <application
+        android:name=".JarvisApplication"
         android:usesCleartextTraffic="true"
         android:allowBackup="true"
         android:label="Jarvis Mobile"

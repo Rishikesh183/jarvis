@@ -2,6 +2,7 @@ package com.jarvis.mobile
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlin.coroutines.coroutineContext
 
 // What the assistant is costing, visible in the app rather than buried in
 // logs. Two different numbers, from two different places:
@@ -16,6 +17,17 @@ import kotlinx.coroutines.flow.asStateFlow
 // Vision calls are counted separately: OmniParser bills per prediction, not
 // per token, so folding them into a token total would be misleading.
 object UsageStats {
+    private val _taskUsage = MutableStateFlow<TaskUsage?>(null)
+    val taskUsage = _taskUsage.asStateFlow()
+
+    fun newTask(): TaskRun = TaskRun().also { _taskUsage.value = it.usage }
+
+    internal fun publish(task: TaskRun) {
+        if (_taskUsage.value?.id == task.usage.id) _taskUsage.value = task.usage
+    }
+
+    suspend fun reserveModelCall(): Boolean = coroutineContext[TaskRun]?.reserveModelCall() ?: true
+    suspend fun reserveVisionCall(): Boolean = coroutineContext[TaskRun]?.reserveVisionCall() ?: true
     private val _tokensUsed = MutableStateFlow(0L)
     val tokensUsed = _tokensUsed.asStateFlow()
 
@@ -41,8 +53,9 @@ object UsageStats {
     fun markRateLimited() { rateLimited = true }
     fun clearRateLimited() { rateLimited = false }
 
-    fun recordGroqCall(totalTokens: Long) {
+    suspend fun recordGroqCall(totalTokens: Long, input: Long = 0, output: Long = 0, reasoning: Long = 0) {
         if (totalTokens > 0) _tokensUsed.value += totalTokens
+        coroutineContext[TaskRun]?.record(input, output, reasoning, totalTokens)
     }
 
     fun recordRemaining(remaining: Long?) {
@@ -51,6 +64,10 @@ object UsageStats {
 
     fun recordVlmCall(predictSeconds: Double?) {
         _vlmCalls.value += 1
+        recordVlmTime(predictSeconds)
+    }
+
+    fun recordVlmTime(predictSeconds: Double?) {
         if (predictSeconds != null && predictSeconds > 0) {
             _vlmSeconds.value += predictSeconds
         }

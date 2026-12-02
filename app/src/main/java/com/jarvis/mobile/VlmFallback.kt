@@ -2,6 +2,7 @@ package com.jarvis.mobile
 
 import android.util.Base64
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -37,6 +38,9 @@ object VlmFallback {
         .readTimeout(90, TimeUnit.SECONDS)
         .build()
 
+    private var cachedKey: String? = null
+    private var cachedElements = emptyList<VisualElement>()
+
     fun isConfigured(): Boolean = API_KEY.isNotBlank()
 
     /** Screenshot in, tappable elements out. Returns empty on any failure —
@@ -49,6 +53,11 @@ object VlmFallback {
                 return@withContext emptyList()
             }
 
+            val key = "$screenW:$screenH:" + java.security.MessageDigest.getInstance("SHA-256")
+                .digest(pngBytes).contentToString()
+            if (key == cachedKey) return@withContext cachedElements
+            if (!UsageStats.reserveVisionCall()) return@withContext emptyList()
+            UsageStats.recordVlmCall(null)
             try {
                 val dataUri = "data:image/png;base64," +
                     Base64.encodeToString(pngBytes, Base64.NO_WRAP)
@@ -67,7 +76,7 @@ object VlmFallback {
                     .post(body)
                     .build()
 
-                client.newCall(request).execute().use { response ->
+                client.newCall(request).awaitResponse().use { response ->
                     val raw = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
                         Log.e(TAG, "omniparser call failed: ${response.code} ${raw.take(300)}")
@@ -85,10 +94,17 @@ object VlmFallback {
                             ?.takeIf { !it.isNaN() }
                     }.getOrNull()
                     Log.d(TAG, "omniparser predict_time: ${predictTime ?: "unknown"}s")
-                    UsageStats.recordVlmCall(predictTime)
+                    UsageStats.recordVlmTime(predictTime)
 
-                    parseElements(raw, screenW, screenH)
+                    parseElements(raw, screenW, screenH).also {
+                        if (it.isNotEmpty()) {
+                            cachedKey = key
+                            cachedElements = it
+                        }
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "omniparser call errored", e)
                 emptyList()

@@ -15,8 +15,9 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Runs one scheduled command, then stops.
@@ -71,40 +72,48 @@ class TaskRunnerService : Service() {
             ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:scheduled-task")
             ?.apply { acquire(RUN_TIMEOUT_MS) }
 
-        scope.launch {
+        scope.launch(UsageStats.newTask()) {
+            val task = coroutineContext[TaskRun]!!
+            var taskState = "interrupted"
+            TaskJournal.start(this@TaskRunnerService, task.usage.id, command)
             try {
-                runScheduled(command)
+                taskState = runScheduled(command)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                taskState = "failed"
                 Log.e(TAG, "scheduled command failed", e)
+                ExecutionStatus.planFinished("Scheduled task failed")
+                announce("Your scheduled task failed. Please check Jarvis.", command)
             } finally {
+                task.finish()
+                TaskJournal.finish(this@TaskRunnerService, task.usage, taskState)
                 stopSelf()
             }
         }
         return START_NOT_STICKY
     }
 
-    private suspend fun runScheduled(command: String) {
+    private suspend fun runScheduled(command: String): String {
         ExecutionStatus.planStarted(command)
-        val screen = CommandAccessibilityService.instance?.screenSummary().orEmpty()
-        val subtasks = GroqClient.plan(command, screen)
-        Log.d(TAG, "scheduled plan: $subtasks")
-
-        if (subtasks.isEmpty()) {
-            val why = if (UsageStats.rateLimited) "I hit my Groq rate limit"
-            else "I couldn't work out how to do it"
-            ExecutionStatus.planFinished("Scheduled task failed")
-            announce("Your scheduled task didn't run — $why.", command)
-            return
+        // Include planning in the timeout. A non-null outcome represents every
+        // normal finish, including failure or a task needing human input.
+        val outcome = executeScheduled(RUN_TIMEOUT_MS, plan = {
+            val screen = CommandAccessibilityService.instance?.screenSummary().orEmpty()
+            GroqClient.plan(command, screen)
+        }, execute = { steps -> ActionExecutor.executePlan(steps, command) { null } })
+        when (outcome?.state) {
+            null -> {
+                ExecutionStatus.planFinished("Scheduled task timed out")
+                announce("Your scheduled task took too long and I stopped it.", command)
+            }
+            PlanState.COMPLETED -> notify("Scheduled task completed", command)
+            else -> {
+                ExecutionStatus.planFinished("Scheduled task needs attention")
+                announce("Your scheduled task couldn't finish. Please check Jarvis.", command)
+            }
         }
-
-        // No askForCorrection: there is nobody there to answer.
-        val ran = withTimeoutOrNull(RUN_TIMEOUT_MS) {
-            ActionExecutor.executePlan(subtasks, command) { null }
-        }
-        if (ran == null) {
-            Log.w(TAG, "scheduled command timed out")
-            announce("Your scheduled task took too long and I stopped it.", command)
-        }
+        return outcome?.state?.name?.lowercase() ?: "timed_out"
     }
 
     /** Says it out loud AND leaves a notification. Spoken alone is no good

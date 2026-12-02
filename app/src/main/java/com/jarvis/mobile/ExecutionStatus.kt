@@ -16,7 +16,7 @@ object ExecutionStatus {
 
     fun planStarted(heard: String) {
         _isRunning.value = true
-        _statusText.value = "Groq is planning: \"$heard\""
+        _statusText.value = "Planning: \"$heard\""
     }
 
     fun stepStarted(subtask: String, attempt: Int) {

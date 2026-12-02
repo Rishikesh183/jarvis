@@ -18,6 +18,8 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -128,7 +130,7 @@ class ListenerService : Service() {
                 val heard = matches?.firstOrNull().orEmpty()
                 if (heard.isNotBlank()) {
                     Log.d(TAG, "heard: \"$heard\"")
-                    handleHeard(heard.lowercase())
+                    handleHeard(heard)
                 }
                 restartListening()
             }
@@ -182,71 +184,94 @@ class ListenerService : Service() {
         // have it kill its own parent.
         if (depth == 0) planJob?.cancel()
         ExecutionStatus.planStarted(command)
-        planJob = serviceScope.launch {
-            val screen = CommandAccessibilityService.instance?.screenSummary().orEmpty()
-            val context = listOf(sessionMemory.asContextLine(), screen)
-                .filter { it.isNotBlank() }
-                .joinToString("\n")
-            val subtasks = GroqClient.plan(command, context)
-            Log.d(TAG, "plan: $subtasks")
-            if (subtasks.isEmpty()) {
-                // A rate-limited planner returns an empty plan, which looks
-                // exactly like "I didn't understand" unless we check. Say
-                // which it was — the user can wait out a quota, but not a
-                // problem they've been told is their own diction.
-                val limited = UsageStats.rateLimited
-                ExecutionStatus.planFinished(
-                    if (limited) "Groq rate limit reached" else "Groq couldn't plan that command"
-                )
-                TtsHelper.speak(
-                    this@ListenerService,
-                    if (limited) "I've hit my Groq rate limit. Give it a minute and try again."
-                    else "Sorry, I didn't get that."
-                )
-                return@launch
-            }
-            sessionMemory.updateFromSubtasks(subtasks)
-            // The original command travels with the plan: when a step
-            // fails, recovery needs to know what the user actually wanted,
-            // not just which subtask broke.
-            val followUp = ActionExecutor.executePlan(subtasks, command, ::askForCorrection)
-            if (followUp != null && depth < 2) {
-                Log.d(TAG, "running follow-up command: \"$followUp\"")
+        planJob = serviceScope.launch(UsageStats.newTask()) {
+            val task = coroutineContext[TaskRun]!!
+            var taskState = "interrupted"
+            TaskJournal.start(this@ListenerService, task.usage.id, command)
+            try {
+                val screen = CommandAccessibilityService.instance?.screenSummary().orEmpty()
+                val context = listOf(sessionMemory.asContextLine(), screen)
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n")
+                val subtasks = GroqClient.plan(command, context)
+                Log.d(TAG, "plan: $subtasks")
+                if (subtasks.isEmpty()) {
+                    taskState = "failed"
+                    // A rate-limited planner returns an empty plan, which looks
+                    // exactly like "I didn't understand" unless we check. Say
+                    // which it was — the user can wait out a quota, but not a
+                    // problem they've been told is their own diction.
+                    val limited = UsageStats.rateLimited
+                    ExecutionStatus.planFinished(
+                        if (limited) "Groq rate limit reached" else "Groq couldn't plan that command"
+                    )
+                    TtsHelper.speak(
+                        this@ListenerService,
+                        if (limited) "I've hit my Groq rate limit. Give it a minute and try again."
+                        else "Sorry, I didn't get that."
+                    )
+                    return@launch
+                }
+                sessionMemory.updateFromSubtasks(subtasks)
+                // The original command travels with the plan: when a step
+                // fails, recovery needs to know what the user actually wanted,
+                // not just which subtask broke.
+                val outcome = ActionExecutor.executePlan(subtasks, command, ::askForCorrection)
+                taskState = outcome.state.name.lowercase()
+                val followUp = outcome.followUp
+                if (followUp != null && depth < 2) {
+                    Log.d(TAG, "running follow-up command: \"$followUp\"")
+                    lastActivityAt = System.currentTimeMillis()
+                    runCommand(followUp, depth + 1)
+                    return@launch
+                }
+                // Explicitly re-arm rather than trusting the recogniser to have
+                // kept cycling through all of that. A long task involves several
+                // spoken lines and a lot of main-thread tree walking, and the
+                // restart posted before it began may long since have been
+                // swallowed by an error.
+                Log.d(TAG, "command finished — re-arming the listener")
                 lastActivityAt = System.currentTimeMillis()
-                runCommand(followUp, depth + 1)
-                return@launch
+                restartListening()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                taskState = "failed"
+                Log.e(TAG, "command failed", e)
+                ExecutionStatus.planFinished("Task failed")
+                TtsHelper.speak(this@ListenerService, "I couldn't finish that task. Please try again.")
+            } finally {
+                task.finish()
+                TaskJournal.finish(this@ListenerService, task.usage, taskState)
+                lastActivityAt = System.currentTimeMillis()
+                restartListening()
             }
-            // Explicitly re-arm rather than trusting the recogniser to have
-            // kept cycling through all of that. A long task involves several
-            // spoken lines and a lot of main-thread tree walking, and the
-            // restart posted before it began may long since have been
-            // swallowed by an error.
-            Log.d(TAG, "command finished — re-arming the listener")
-            lastActivityAt = System.currentTimeMillis()
-            restartListening()
         }
     }
 
     private fun handleHeard(heard: String) {
+        val normalized = heard.lowercase().trim().trimEnd('.', '!', '?')
         when (mode) {
             Mode.WAKE_WORD -> {
-                if (heard.contains(WAKE_PHRASE)) {
+                if (normalized.contains(WAKE_PHRASE)) {
                     Log.d(TAG, "WAKE WORD DETECTED — command session started")
                     mode = Mode.ACTIVE_SESSION
                     lastActivityAt = System.currentTimeMillis()
                     updateNotification("Session active — listening for a command")
+                    val command = heard.substring(normalized.indexOf(WAKE_PHRASE) + WAKE_PHRASE.length).trim().trimStart(',', ' ')
+                    if (command.isNotBlank()) handleHeard(command)
                 }
             }
             Mode.ACTIVE_SESSION -> {
                 lastActivityAt = System.currentTimeMillis()
-                if (CLOSE_PHRASES.any { heard.contains(it) }) {
+                if (CLOSE_PHRASES.any { normalized == it }) {
                     Log.d(TAG, "close phrase detected, ending command session")
                     endSession()
                     return
                 }
                 // Checked before planning: "stop" is about the task in
                 // flight, never a new task to plan.
-                if (STOP_PHRASES.any { heard.trim() == it || heard.contains(it) }) {
+                if (STOP_PHRASES.any { normalized == it || normalized == "$it please" }) {
                     Log.d(TAG, "stop phrase detected, abandoning the running task")
                     abortCurrentTask()
                     return
@@ -304,6 +329,8 @@ class ListenerService : Service() {
             val correction = withTimeoutOrNull(CORRECTION_LISTEN_TIMEOUT_MS) { captureOneUtterance() }
             Log.d(TAG, "correction heard: $correction")
             correction
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "askForCorrection failed", e)
             null

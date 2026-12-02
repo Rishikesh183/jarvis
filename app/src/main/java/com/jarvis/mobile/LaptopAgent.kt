@@ -1,6 +1,7 @@
 package com.jarvis.mobile
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -82,7 +83,7 @@ object LaptopAgent {
                     .post(payload.toString().toRequestBody("application/json".toMediaType()))
                     .build()
 
-                client.newCall(request).execute().use { response ->
+                client.newCall(request).awaitResponse().use { response ->
                     val raw = response.body?.string().orEmpty()
                     Log.d(TAG, "<- ${response.code} ${raw.take(300)}")
                     if (response.code == 401) {
@@ -91,6 +92,8 @@ object LaptopAgent {
                     val json = JSONObject(raw)
                     AgentReply(json.optBoolean("ok", false), json.optString("output"))
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "laptop call failed", e)
                 AgentReply(false, explain(e))

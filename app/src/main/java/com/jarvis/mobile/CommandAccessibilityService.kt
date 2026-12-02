@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
@@ -14,7 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
-data class ActionResult(val ok: Boolean, val message: String)
+data class ActionResult(val ok: Boolean, val message: String, val mayHaveCompleted: Boolean = false)
 
 /** One possible on-screen match for a spoken name — see findCandidates. */
 data class Candidate(val label: String, val node: AccessibilityNodeInfo)
@@ -141,6 +142,107 @@ class CommandAccessibilityService : AccessibilityService() {
         private const val TAG = "JarvisAccessibility"
         var instance: CommandAccessibilityService? = null
             private set
+    }
+
+    private val snapshots = SnapshotRegistry<AccessibilityNodeInfo>()
+
+    private fun controlLabel(node: AccessibilityNodeInfo): String =
+        (node.contentDescription?.toString()?.takeIf { it.isNotBlank() }
+            ?: node.hintText?.toString()?.takeIf { it.isNotBlank() }
+            ?: if (node.isEditable) "text input" else node.text?.toString().orEmpty()).trim()
+
+    private fun screenNodes(): List<AccessibilityNodeInfo> {
+        val root = rootInActiveWindow ?: return emptyList()
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        fun walk(node: AccessibilityNodeInfo, depth: Int) {
+            if (nodes.size >= 600 || depth > 40) return
+            if (node.isVisibleToUser) nodes.add(node)
+            for (i in 0 until node.childCount) node.getChild(i)?.let { walk(it, depth + 1) }
+        }
+        walk(root, 0)
+        return nodes
+    }
+
+    private fun fingerprint(nodes: List<AccessibilityNodeInfo>): String {
+        val state = buildString {
+            append(resources.configuration.orientation)
+            nodes.forEach { node ->
+                val bounds = Rect().also { node.getBoundsInScreen(it) }
+                append('|').append(node.windowId).append(node.packageName).append(node.viewIdResourceName)
+                append(node.className).append(bounds.toShortString()).append(node.isEnabled)
+                append(node.isChecked).append(node.isSelected).append(node.isFocused)
+                if (!node.isPassword) append(node.text).append(node.contentDescription).append(node.hintText)
+            }
+        }
+        return java.security.MessageDigest.getInstance("SHA-256").digest(state.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    fun captureSnapshot(): ScreenSnapshot {
+        val nodes = screenNodes()
+        val targets = nodes.filter { node ->
+            node.isEnabled && !node.isPassword && (node.isClickable || node.isEditable ||
+                ((node.text?.isNotBlank() == true || node.contentDescription?.isNotBlank() == true) && node.parent?.isClickable == true))
+        }.take(40)
+        val refs = targets.mapIndexed { index, node -> "n${index + 1}" to node }.toMap()
+        val id = snapshots.register(fingerprint(nodes), refs)
+        return ScreenSnapshot(id, currentPackage(), refs.map { (ref, node) ->
+            ScreenControl(ref, controlLabel(node), node.className?.toString()?.substringAfterLast('.').orEmpty(),
+                node.viewIdResourceName.orEmpty(), node.isEditable)
+        })
+    }
+
+    /** A cache key for the screen's control structure, excluding typed values and message contents. */
+    fun actionContextKey(): String {
+        val structure = screenNodes().filter { it.isClickable || it.isEditable }.take(80).joinToString("|") {
+            "${it.className}:${it.viewIdResourceName}:${it.isEditable}:${it.contentDescription}:${it.hintText}"
+        }
+        return java.security.MessageDigest.getInstance("SHA-256").digest(structure.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    fun clickLearned(selector: LearnedSelector): ActionResult {
+        val snapshot = captureSnapshot()
+        val matches = snapshot.controls.filter { control ->
+            control.role == selector.role && if (selector.resourceId.isNotBlank()) {
+                control.resourceId == selector.resourceId && control.label == selector.label
+            } else control.label == selector.label
+        }
+        val control = matches.singleOrNull() ?: return ActionResult(false, "remembered control is missing or ambiguous")
+        return clickSnapshot(snapshot.id, control.ref)
+    }
+
+    fun clickSnapshot(id: Long, ref: String): ActionResult {
+        val node = snapshots.resolve(id, ref, fingerprint(screenNodes()))
+            ?: return ActionResult(false, "stale or unknown screen reference — inspect a fresh snapshot")
+        if (!node.refresh() || !node.isVisibleToUser || !node.isEnabled) {
+            return ActionResult(false, "control is no longer available")
+        }
+        snapshots.invalidate()
+        return click(node)
+    }
+
+    fun snapshotControlName(id: Long, ref: String): String? =
+        snapshots.resolve(id, ref, fingerprint(screenNodes()))?.let {
+            controlLabel(it) + " " + it.viewIdResourceName.orEmpty()
+        }
+
+    fun whatsappRecipient(): String? =
+        findByResourceId("com.whatsapp:id/conversation_contact_name")?.text?.toString()
+
+    fun whatsappDraft(): String? =
+        (findByResourceId("com.whatsapp:id/entry") ?: findEditText("message"))?.let { it.text?.toString().orEmpty() }
+
+    suspend fun typeSnapshot(id: Long, ref: String, text: String): ActionResult {
+        val node = snapshots.resolve(id, ref, fingerprint(screenNodes()))
+            ?: return ActionResult(false, "stale or unknown screen reference — inspect a fresh snapshot")
+        if (!node.refresh() || !node.isEditable || !node.isEnabled || node.isPassword || !node.isVisibleToUser) {
+            return ActionResult(false, "reference is not an available text field")
+        }
+        snapshots.invalidate()
+        val ok = setText(node, text)
+        delay(500)
+        return ActionResult(ok, if (ok) "typed into selected field" else "selected field rejected text")
     }
 
     override fun onServiceConnected() {
@@ -305,7 +407,8 @@ class CommandAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: return emptyList()
         val out = mutableListOf<AccessibilityNodeInfo>()
         fun walk(node: AccessibilityNodeInfo) {
-            if (node.className?.toString() in INPUT_CLASSES) out.add(node)
+            if (node.isVisibleToUser && node.isEnabled && !node.isPassword &&
+                (node.isEditable || node.className?.toString() in INPUT_CLASSES)) out.add(node)
             for (i in 0 until node.childCount) node.getChild(i)?.let { walk(it) }
         }
         walk(root)
@@ -314,12 +417,13 @@ class CommandAccessibilityService : AccessibilityService() {
 
     private fun findEditText(fieldHint: String): AccessibilityNodeInfo? {
         val hint = fieldHint.lowercase()
-        return allInputNodes().firstOrNull { node ->
+        return allInputNodes().filter { node ->
             val text = node.text?.toString().orEmpty()
             val desc = node.contentDescription?.toString().orEmpty()
             text.lowercase().contains(hint) || desc.lowercase().contains(hint) ||
+                node.hintText?.toString()?.lowercase()?.contains(hint) == true ||
                 (node.viewIdResourceName?.lowercase()?.contains(hint) == true)
-        }
+        }.singleOrNull()
     }
 
     private fun clickableAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo {
@@ -384,7 +488,7 @@ class CommandAccessibilityService : AccessibilityService() {
             val tapResult = click(tapTarget)
             if (tapResult.ok) {
                 delay(1000)
-                val el = findEditText(fieldHint) ?: allInputNodes().firstOrNull()
+                val el = findEditText(fieldHint) ?: allInputNodes().singleOrNull()
                 if (el != null) {
                     val ok = setText(el, text)
                     return if (ok) ActionResult(true, "typed into field matching '$fieldHint' (after tap)")
@@ -393,16 +497,9 @@ class CommandAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Blind fallback (mirrors android_tree.py's type_into): no element
-        // matched the hint at all — e.g. Samsung Notes' body field has no
-        // label/placeholder text to match against. Just use the first
-        // visible EditText on screen, since on a single-field screen
-        // that's almost always the right one.
-        val anyEditText = allInputNodes().firstOrNull()
-            ?: return ActionResult(false, "no text input found matching '$fieldHint'")
-        val ok = setText(anyEditText, text)
-        return if (ok) ActionResult(true, "typed into first visible text field (no match for '$fieldHint')")
-        else ActionResult(false, "typeInto failed on fallback field for '$fieldHint'")
+        // Ambiguous fields go to snapshot-based selection in ActionExecutor;
+        // never silently type into the first of several fields.
+        return ActionResult(false, "no unambiguous text input found matching '$fieldHint'")
     }
 
     fun pressBack(): ActionResult {
@@ -588,38 +685,46 @@ class CommandAccessibilityService : AccessibilityService() {
             Log.d(TAG, "screenshot needs Android 11+")
             return null
         }
-        val bitmap = suspendCancellableCoroutine<android.graphics.Bitmap?> { cont ->
+        val bitmap = captureScreenshotBitmap11() ?: return null
+        return try {
+            java.io.ByteArrayOutputStream().use { out ->
+                // Keep screenshot and display coordinates identical for local OCR
+                // and hosted grounding; downscaling used to halve OCR tap positions.
+                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+                out.toByteArray()
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private var lastScreenshotAt = 0L
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun captureScreenshotBitmap11(): android.graphics.Bitmap? {
+        val wait = 350L - (android.os.SystemClock.elapsedRealtime() - lastScreenshotAt)
+        if (wait > 0) delay(wait)
+        lastScreenshotAt = android.os.SystemClock.elapsedRealtime()
+        return suspendCancellableCoroutine { cont ->
             takeScreenshot(
-                android.view.Display.DEFAULT_DISPLAY,
-                applicationContext.mainExecutor,
+                android.view.Display.DEFAULT_DISPLAY, applicationContext.mainExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(result: ScreenshotResult) {
-                        val hardware = android.graphics.Bitmap.wrapHardwareBuffer(
-                            result.hardwareBuffer, result.colorSpace
-                        )
-                        // Copy off the hardware buffer before releasing it;
-                        // a hardware bitmap can't be compressed directly.
-                        val software = hardware?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
-                        result.hardwareBuffer.close()
-                        if (cont.isActive) cont.resume(software)
+                        val hardware = android.graphics.Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                        val software = try {
+                            hardware?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                        } finally {
+                            hardware?.recycle()
+                            result.hardwareBuffer.close()
+                        }
+                        if (cont.isActive) cont.resume(software) else software?.recycle()
                     }
-
                     override fun onFailure(errorCode: Int) {
-                        Log.e(TAG, "screenshot failed: error=$errorCode")
+                        Log.w(TAG, "screenshot unavailable: $errorCode")
                         if (cont.isActive) cont.resume(null)
                     }
                 },
             )
-        } ?: return null
-
-        return java.io.ByteArrayOutputStream().use { out ->
-            // Downscaled: OmniParser doesn't need full resolution, and a
-            // smaller image means a much faster round trip.
-            val scaled = android.graphics.Bitmap.createScaledBitmap(
-                bitmap, bitmap.width / 2, bitmap.height / 2, true
-            )
-            scaled.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, out)
-            out.toByteArray()
         }
     }
 
@@ -1090,12 +1195,7 @@ class CommandAccessibilityService : AccessibilityService() {
      * alters content further down — so this takes a wide sample of labels
      * plus the overall text length. */
     fun screenSignature(): String {
-        val pkg = currentPackage()
-        val labels = interactiveElements(limit = 20)
-            .joinToString("|") { normalize(it.label) }
-        // Catches content changing under an unchanged set of controls.
-        val textLength = screenText(2000).length
-        return "$pkg#$textLength#$labels"
+        return fingerprint(screenNodes())
     }
 
     /** Everything readable on screen, flattened in reading order.

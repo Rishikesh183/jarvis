@@ -142,6 +142,8 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 }
+            }.combine(UsageStats.taskUsage) { total, task ->
+                if (task == null) total else "$total\n${task.describe()}"
             }.collect { usageText.text = it }
         }
     }

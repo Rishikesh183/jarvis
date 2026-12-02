@@ -2,6 +2,7 @@ package com.jarvis.mobile
 
 import android.util.Log
 import kotlinx.coroutines.delay
+import kotlin.coroutines.coroutineContext
 
 private val OPEN_APP_RE = Regex("^open\\s+(.+)$", RegexOption.IGNORE_CASE)
 private val SEARCH_RE = Regex("search for ['\"](.+?)['\"]", RegexOption.IGNORE_CASE)
@@ -10,6 +11,8 @@ private val TYPE_RE = Regex("type ['\"](.+?)['\"] into (.+)$", RegexOption.IGNOR
 // literal words "the first video" against the screen.
 private val FIRST_RESULT_RE =
     Regex("^click the first (result|video|link|song|item|one|playlist|mix|album)$", RegexOption.IGNORE_CASE)
+private val REF_CLICK_RE = Regex("^Click ref (\\d+) (n\\d+)$", RegexOption.IGNORE_CASE)
+private val REF_TYPE_RE = Regex("^Type ['\"](.+)['\"] into ref (\\d+) (n\\d+)$", RegexOption.IGNORE_CASE)
 private val CLICK_RE = Regex("^click\\s+(.+)$", RegexOption.IGNORE_CASE)
 private val BACK_RE = Regex("^(go back|back)$", RegexOption.IGNORE_CASE)
 private val ENTER_RE = Regex("^(press enter|submit|search it|go)$", RegexOption.IGNORE_CASE)
@@ -220,7 +223,6 @@ fun despell(text: String): String {
 
 object ActionExecutor {
     private const val TAG = "JarvisExecutor"
-    private const val MAX_ATTEMPTS = 3
 
     // How many times one command may stop, look at the screen and re-plan
     // the rest of itself. Two is enough to recover from a plan written
@@ -236,7 +238,6 @@ object ActionExecutor {
     // reasoning about and the screen is worth LOOKING at instead — custom-
     // drawn UIs, canvas-based apps, and system surfaces that expose almost
     // nothing.
-    private const val MIN_READABLE_ELEMENTS = 4
 
     // Actions that MUST visibly change the screen to have worked. Toggles
     // are deliberately absent: they dive into settings and come straight
@@ -253,6 +254,38 @@ object ActionExecutor {
     // not to be felt between steps.
     private const val SETTLE_MS = 700L
 
+    private suspend fun rememberWhatsAppDraft(service: CommandAccessibilityService, text: String) {
+        if (service.currentPackage() != "com.whatsapp" || service.whatsappDraft() != text) return
+        val task = coroutineContext[TaskRun] ?: return
+        task.messageDraft = MessageDraft(task.messageRecipient ?: service.whatsappRecipient().orEmpty(), text)
+    }
+
+    private suspend fun sendChecked(
+        service: CommandAccessibilityService,
+        action: suspend () -> ActionResult,
+    ): ActionResult {
+        val task = coroutineContext[TaskRun]
+        val draft = task?.messageDraft
+        if (service.currentPackage() != "com.whatsapp" || draft == null) return action()
+        if (!draft.matches(service.whatsappRecipient(), service.whatsappDraft())) {
+            return ActionResult(false, "conversation or message differs from the requested draft; inspect before sending")
+        }
+        val result = action()
+        if (!result.ok) return result
+        // UI acceptance is not evidence of delivery. Verify composer clearance,
+        // and never automatically resend an accepted but uncertain submission.
+        repeat(5) {
+            delay(300)
+            val currentDraft = service.whatsappDraft()
+            if (currentDraft != null && currentDraft.isEmpty() &&
+                normalize(service.whatsappRecipient().orEmpty()) == normalize(draft.recipient)) {
+                task.messageDraft = null
+                return ActionResult(true, "message submitted (composer cleared)")
+            }
+        }
+        return ActionResult(false, "send was accepted but couldn't be verified; check WhatsApp before retrying", true)
+    }
+
     /** Mirrors android_agent.py's _resolve_tap: try the current app's
      * KNOWN_ACTIONS exact label first, then ACTION_SYNONYMS fuzzy
      * expansion, then a raw text match (for contact names etc). */
@@ -260,15 +293,25 @@ object ActionExecutor {
         val targetL = target.lowercase()
         val pkg = service.currentPackage()
         val context = service.applicationContext
+        val screenKey = service.actionContextKey()
 
         // Something we worked out for this app before — free and instant.
-        LearnedActions.get(context, pkg, target)?.let { learned ->
-            val result = service.tapExact(learned).takeIf { it.ok } ?: service.tapText(learned)
+        LearnedActions.get(context, pkg, target, screenKey)?.let { learned ->
+            val result = service.clickLearned(learned)
             if (result.ok) return result
             // The app moved or renamed it; drop the stale mapping and
             // re-derive below rather than failing on old knowledge.
             Log.d(TAG, "learned label '$learned' no longer works — forgetting it")
-            LearnedActions.forget(context, pkg, target)
+            LearnedActions.forget(context, pkg, target, screenKey)
+        }
+
+        if (pkg !in KNOWN_APPS.values) {
+            val snapshot = service.captureSnapshot()
+            val exact = snapshot.controls.filter { normalize(it.label) == normalize(target) }.singleOrNull()
+            if (exact != null) return service.clickSnapshot(snapshot.id, exact.ref)
+            // Unknown apps must not inherit fuzzy label guesses tuned for known
+            // apps. Ground the choice in the controls actually present instead.
+            return resolveTapFromScreen(service, target)
         }
 
         KNOWN_ACTIONS[pkg]?.forEach { (actionName, labels) ->
@@ -308,66 +351,53 @@ object ActionExecutor {
         service: CommandAccessibilityService,
         target: String,
     ): ActionResult {
-        val elements = service.interactiveElements()
-        if (elements.isEmpty()) {
-            // Nothing readable in the tree at all — a custom-drawn UI. Only
-            // pixels are left, so hand it to the vision model.
-            Log.d(TAG, "no readable elements — trying vision fallback for '$target'")
-            return resolveTapFromPixels(service, target)
+        val snapshot = service.captureSnapshot()
+        if (snapshot.controls.isEmpty()) return resolveTapFromPixels(service, target)
+        val ref = GroqClient.chooseControl(target, snapshot)
+            ?: return resolveTapFromPixels(service, target)
+        val chosen = snapshot.controls.first { it.ref == ref }
+        val screenKey = service.actionContextKey()
+        val result = service.clickSnapshot(snapshot.id, ref)
+        if (result.ok) {
+            coroutineContext[TaskRun]?.pendingSelector = PendingSelector(snapshot.packageName, target, chosen, screenKey)
         }
-
-        Log.d(TAG, "asking groq to pick for '$target' among: ${elements.map { it.label.take(30) }}")
-        val index = GroqClient.chooseElement(target, elements.map { it.label })
-            ?: return ActionResult(false, "no element found matching '$target'")
-
-        val chosen = elements[index]
-        // Read the package before tapping — the tap usually navigates, and
-        // the mapping belongs to the app we chose it in, not the next one.
-        val pkg = service.currentPackage()
-        val result = service.click(chosen.node)
-        if (!result.ok) return result
-
-        LearnedActions.remember(service.applicationContext, pkg, target, chosen.label)
-        return ActionResult(true, "clicked '${chosen.label}' (chosen from screen)")
+        return result
     }
 
-    /** Vision fallback: screenshot -> OmniParser -> tap by coordinate.
-     *
-     * Reached only when the accessibility tree is empty, which is the one
-     * situation where none of the cheaper approaches can work at all. The
-     * result isn't cached like the tree-based path — coordinates are only
-     * valid for the exact layout they were found in, so a remembered
-     * position would be wrong the moment anything moves. */
+    /** Local screenshot OCR, then optional hosted perception. Coordinates are
+     * accepted only after checking both current pixels and the accessibility tree. */
     private suspend fun resolveTapFromPixels(
         service: CommandAccessibilityService,
         target: String,
     ): ActionResult {
-        if (!VlmFallback.isConfigured()) {
-            return ActionResult(false, "no element found matching '$target'")
-        }
-
-        // Said out loud regardless of the narration toggle: this path is
-        // slow (a round trip to a hosted vision model) and costs real
-        // money, so it shouldn't happen invisibly.
-        ExecutionStatus.stepStarted("Looking at the screen with the vision model", 1)
-        TtsHelper.speak(service.applicationContext, "I can't read this screen, so I'm looking at it instead.")
-
         val png = service.captureScreenshotPng()
             ?: return ActionResult(false, "couldn't capture the screen for '$target'")
-
-        val (w, h) = service.screenSize()
-        val elements = VlmFallback.detectElements(png, w, h)
-        if (elements.isEmpty()) {
-            return ActionResult(false, "nothing recognisable on screen for '$target'")
+        val signature = service.screenSignature()
+        val local = kotlinx.coroutines.withTimeoutOrNull(5000) { LocalScreenOcr.detect(png) }.orEmpty()
+        val exact = local.filter { normalize(it.label) == normalize(target) }
+        val match = exact.singleOrNull() ?: local.filter {
+            normalize(it.label).contains(normalize(target))
+        }.singleOrNull()
+        val chosen = if (match != null) match else {
+            if (!VlmFallback.isConfigured()) return ActionResult(false, "no readable control matches '$target'")
+            ExecutionStatus.stepStarted("Looking at the screen", 1)
+            val (w, h) = service.screenSize()
+            val elements = VlmFallback.detectElements(png, w, h)
+            val direct = elements.filter { normalize(it.label) == normalize(target) }.singleOrNull()
+            direct ?: run {
+                val index = GroqClient.chooseElement(target, elements.map { it.label })
+                    ?: return ActionResult(false, "no visible control matches '$target'")
+                elements[index]
+            }
         }
-
-        val index = GroqClient.chooseElement(target, elements.map { it.label })
-            ?: return ActionResult(false, "no visible control matches '$target'")
-
-        val chosen = elements[index]
-        Log.d(TAG, "vision fallback tapping '${chosen.label}' at (${chosen.x}, ${chosen.y})")
-        val result = service.tapAt(chosen.x, chosen.y)
-        return if (result.ok) ActionResult(true, "tapped '${chosen.label}' (seen on screen)") else result
+        // Tree checks alone cannot detect a custom-drawn canvas changing. Compare
+        // pixels too before dispatching any coordinates returned asynchronously.
+        val currentPng = service.captureScreenshotPng()
+            ?: return ActionResult(false, "couldn't verify the screen before tapping")
+        if (service.screenSignature() != signature || !png.contentEquals(currentPng)) {
+            return ActionResult(false, "screen changed during visual lookup — inspect again")
+        }
+        return service.tapAt(chosen.x, chosen.y)
     }
 
     /** True if the target names a UI action ("call", "send") rather than a
@@ -595,43 +625,14 @@ object ActionExecutor {
         TtsHelper.speak(context, answer)
     }
 
-    /** Describes the current screen well enough to re-plan against.
-     *
-     * Reads the accessibility tree first because it's free and exact. When
-     * the tree comes back nearly empty the screen isn't empty — it's just
-     * unreadable this way, which is precisely when looking at the pixels
-     * earns its cost. */
+    /** One compact accessibility snapshot plus recent failure evidence for recovery. */
     private suspend fun screenContextForRecovery(
         service: CommandAccessibilityService,
     ): String {
-        val elements = service.interactiveElements(limit = 25)
-        val sb = StringBuilder("Current app: ${service.currentPackage()}\n")
-
-        if (elements.size >= MIN_READABLE_ELEMENTS || !VlmFallback.isConfigured()) {
-            if (elements.isNotEmpty()) {
-                sb.append("Controls on screen: ")
-                sb.append(elements.joinToString(", ") { "\"${it.label.take(40)}\"" })
-                sb.append('\n')
-            }
-        } else {
-            // Said out loud regardless of the narration toggle: this is slow
-            // and costs real money, so it shouldn't happen invisibly.
-            Log.d(TAG, "tree has only ${elements.size} controls — looking at the screen instead")
-            ExecutionStatus.stepStarted("Looking at the screen with the vision model", 1)
-            TtsHelper.speak(
-                service.applicationContext,
-                "I can't read this screen, so I'm looking at it instead."
-            )
-            val png = service.captureScreenshotPng()
-            val (w, h) = service.screenSize()
-            val seen = if (png != null) VlmFallback.detectElements(png, w, h) else emptyList()
-            if (seen.isNotEmpty()) {
-                sb.append("Controls visible on screen (seen by the vision model): ")
-                sb.append(seen.joinToString(", ") { "\"${it.label.take(40)}\"" })
-                sb.append('\n')
-            }
-        }
-
+        // Recovery gets one compact grounded snapshot. Do not buy a second
+        // vision pass simply because the screen has fewer than four controls.
+        val snapshot = service.captureSnapshot()
+        val sb = StringBuilder(snapshot.describe()).append('\n')
         val text = service.screenText(800)
         if (text.isNotBlank()) sb.append("Text on screen:\n").append(text)
 
@@ -824,12 +825,11 @@ object ActionExecutor {
      * tomorrow" is a language problem, but "what date is tomorrow" is a
      * clock problem, and the model has no clock. */
     private suspend fun schedule(
-        service: CommandAccessibilityService,
+        context: android.content.Context,
         kind: String,
         phrase: String,
         subject: String?,
     ): ActionResult {
-        val context = service.applicationContext
         val spec = GroqClient.resolveTime(phrase)
         Log.d(TAG, "resolved '$phrase' -> $spec")
 
@@ -914,7 +914,6 @@ object ActionExecutor {
         service: CommandAccessibilityService,
         fromPerson: String?,
     ): ActionResult {
-        val context = service.applicationContext
         val gmail = resolveAppPackage("gmail")
             ?: return ActionResult(false, "Gmail isn't installed")
 
@@ -1241,9 +1240,27 @@ object ActionExecutor {
     ): ActionResult {
         SAY_RE.find(subtask)?.let { return say(it.groupValues[1]) }
 
+        // Native alarms/timers do not need a readable screen or accessibility.
+        JarvisApplication.instance?.let { context ->
+            ALARM_RE.find(subtask)?.let { return schedule(context, "alarm", it.groupValues[1], it.groupValues[2].ifBlank { null }) }
+            TIMER_RE.find(subtask)?.let { return schedule(context, "timer", it.groupValues[1], null) }
+        }
+
         val service = CommandAccessibilityService.instance
             ?: return ActionResult(false, "accessibility service not connected")
 
+        REF_CLICK_RE.matchEntire(subtask)?.let { match ->
+            val name = service.snapshotControlName(match.groupValues[1].toLong(), match.groupValues[2]).orEmpty()
+            if (name.contains("send", ignoreCase = true)) return sendChecked(service) {
+                service.clickSnapshot(match.groupValues[1].toLong(), match.groupValues[2])
+            }
+            return service.clickSnapshot(match.groupValues[1].toLong(), match.groupValues[2])
+        }
+        REF_TYPE_RE.matchEntire(subtask)?.let { match ->
+            val result = service.typeSnapshot(match.groupValues[2].toLong(), match.groupValues[3], match.groupValues[1])
+            if (result.ok) rememberWhatsAppDraft(service, match.groupValues[1])
+            return result
+        }
         BACK_RE.find(subtask)?.let { return service.pressBack() }
         ENTER_RE.find(subtask)?.let { return service.submitTextInput() }
 
@@ -1383,15 +1400,15 @@ object ActionExecutor {
         }
 
         ALARM_RE.find(subtask)?.let { m ->
-            return schedule(service, "alarm", m.groupValues[1].trim(),
+            return schedule(service.applicationContext, "alarm", m.groupValues[1].trim(),
                 m.groupValues[2].trim().takeIf { it.isNotBlank() })
         }
         TIMER_RE.find(subtask)?.let { m ->
-            return schedule(service, "timer", m.groupValues[1].trim(),
+            return schedule(service.applicationContext, "timer", m.groupValues[1].trim(),
                 m.groupValues[2].trim().takeIf { it.isNotBlank() })
         }
         EVENT_RE.find(subtask)?.let { m ->
-            return schedule(service, "event", m.groupValues[2].trim(), m.groupValues[1].trim())
+            return schedule(service.applicationContext, "event", m.groupValues[2].trim(), m.groupValues[1].trim())
         }
         SMS_RE.find(subtask)?.let { m ->
             return sendSms(service, m.groupValues[1].trim(), m.groupValues[2].trim(), askUser)
@@ -1431,6 +1448,7 @@ object ActionExecutor {
             val ensured = ensureSearchable(service)
             if (!ensured.ok) return ensured
             val query = resolveContactName(service, m.groupValues[1], askUser)
+            if (service.currentPackage() == "com.whatsapp") coroutineContext[TaskRun]?.messageRecipient = query
             val typed = service.typeInto("search", query)
             if (!typed.ok) return typed
 
@@ -1444,7 +1462,17 @@ object ActionExecutor {
         }
 
         TYPE_RE.find(subtask)?.let { m ->
-            return service.typeInto(m.groupValues[2].trim(), m.groupValues[1])
+            val field = m.groupValues[2].trim()
+            val text = m.groupValues[1]
+            val direct = service.typeInto(field, text)
+            val result = if (direct.ok) direct else {
+                val snapshot = service.captureSnapshot()
+                val inputs = snapshot.copy(controls = snapshot.controls.filter { it.editable })
+                val ref = GroqClient.chooseControl("Type into $field", inputs) ?: return direct
+                service.typeSnapshot(snapshot.id, ref, text)
+            }
+            if (result.ok) rememberWhatsAppDraft(service, text)
+            return result
         }
 
         FIRST_RESULT_RE.find(subtask)?.let { m ->
@@ -1460,6 +1488,9 @@ object ActionExecutor {
 
         CLICK_RE.find(subtask)?.let { m ->
             val target = m.groupValues[1].trim()
+            if (Regex("\\bsend\\b").containsMatchIn(normalize(target))) return sendChecked(service) {
+                resolveTap(service, target)
+            }
             // Screen-state guard, same idea as ensureSearchable: a static
             // plan can call for "Click new note" even when a prior step (or
             // a leftover app state) already left us inside the note editor,
@@ -1487,9 +1518,8 @@ object ActionExecutor {
                         val result = service.click(chosen.node)
                         return if (result.ok) ActionResult(true, "clicked '${chosen.label}'") else result
                     }
-                    // Nothing usable came back — fall through and take the
-                    // best guess rather than failing the whole plan.
-                    Log.d(TAG, "no usable choice heard, falling back to best match")
+                    // No explicit choice means no contact action.
+                    return ActionResult(false, "no unambiguous contact was selected")
                 }
             }
             return resolveTap(service, target)
@@ -1498,209 +1528,47 @@ object ActionExecutor {
         return ActionResult(false, "no handler for subtask: '$subtask'")
     }
 
-    /** Runs one subtask with up to MAX_ATTEMPTS tries — on failure, asks
-     * Groq for an alternative phrasing of the SAME action (mirrors desktop's
-     * replan_after_failure) rather than giving up on the first bad guess.
-     * Each attempt's text/result is pushed to ExecutionStatus for the UI.
-     * If every attempt at a "Click <name>" still fails — usually a speech-
-     * to-text mangled name (short acronyms are the common case: "kmt" or
-     * "k m i t" instead of "kmit") — falls back to asking the user out
-     * loud for the correct name via askForCorrection, then retries the
-     * search+click with whatever they say. */
-    private suspend fun executeWithRetry(
+    /** Execute once, verify locally, then let the task-level screen recovery decide. */
+    private suspend fun executeChecked(
         subtask: String,
         askForCorrection: suspend (String) -> String?,
     ): ActionResult {
-        var current = subtask
-        var lastResult = ActionResult(false, "not attempted")
-
-        // Steps that must run exactly once, for two different reasons:
-        //
-        //  - Unlock: every failed PIN entry counts towards the phone's own
-        //    lockout, so retrying a miscalibrated tap three times could lock
-        //    the device out entirely — far worse than the command failing.
-        //  - The speaking actions: a retry means saying it all over again,
-        //    and the replan prompt doesn't know these actions exist, so it
-        //    would "fix" them into a click on something. Better to fail
-        //    quietly once than to talk over ourselves or act at random.
-        //  - Feature toggles: the retry rephrases "Turn on bluetooth" into
-        //    "Click Bluetooth", which then hunts the FOREGROUND app for a
-        //    control that only ever existed in the settings page or shade
-        //    we just closed. Confirmed real failure — three attempts, each
-        //    one searching Jarvis's own UI for a Bluetooth button.
-        val singleAttempt = UNLOCK_RE.find(subtask) != null ||
-            ANSWER_RE.find(subtask) != null ||
-            READ_SCREEN_RE.find(subtask) != null ||
-            NOTIFICATIONS_RE.find(subtask) != null ||
-            TOGGLE_RE.find(subtask) != null ||
-            //  - Scheduling: a retry would set a SECOND alarm, or send the
-            //    same text twice. These either work or don't; repeating
-            //    them creates real mess in the user's clock and someone
-            //    else's inbox.
-            ALARM_RE.find(subtask) != null ||
-            TIMER_RE.find(subtask) != null ||
-            EVENT_RE.find(subtask) != null ||
-            SMS_RE.find(subtask) != null ||
-            SCHEDULE_RE.find(subtask) != null ||
-            LIST_TASKS_RE.find(subtask) != null ||
-            CANCEL_TASK_RE.find(subtask) != null ||
-            //  - Mail and meetings: a retry means a second draft window or
-            //    a duplicate calendar event.
-            DRAFT_MAIL_RE.find(subtask) != null ||
-            READ_MAIL_RE.find(subtask) != null ||
-            MEETING_RE.find(subtask) != null ||
-            //  - Laptop work: a retry re-runs a build or re-asks Claude
-            //    Code, which costs minutes and possibly money, and the
-            //    screen-change check means nothing for a command that runs
-            //    on another machine entirely.
-            LAPTOP_TASK_RE.find(subtask) != null ||
-            LAPTOP_CODE_RE.find(subtask) != null ||
-            LAPTOP_TASKS_RE.find(subtask) != null ||
-            LAPTOP_PING_RE.find(subtask) != null ||
-            LAPTOP_JOB_RE.find(subtask) != null ||
-            LAPTOP_JOBS_RE.find(subtask) != null ||
-            LAPTOP_OPEN_RE.find(subtask) != null ||
-            LAPTOP_CLAUDE_RE.find(subtask) != null ||
-            LAPTOP_MKDIR_RE.find(subtask) != null ||
-            LAPTOP_MKFILE_RE.find(subtask) != null ||
-            LAPTOP_LS_RE.find(subtask) != null ||
-            LAPTOP_CODEX_RE.find(subtask) != null ||
-            LAPTOP_STATUS_RE.find(subtask) != null ||
-            LAPTOP_GIT_RE.find(subtask) != null ||
-            LAPTOP_GH_RE.find(subtask) != null
-        if (singleAttempt) {
-            ExecutionStatus.stepStarted(subtask, 1)
-            val result = execute(subtask, askForCorrection)
-            Log.d(TAG, "single-attempt step: ok=${result.ok} msg=${result.message}")
-            ExecutionStatus.stepResult(result)
-            return result
+        coroutineContext[TaskRun]?.pendingSelector = null
+        val service = CommandAccessibilityService.instance
+        if (service != null && AppSettings.isVerboseTtsEnabled(service.applicationContext)) {
+            TtsHelper.speak(service.applicationContext, narrationFor(subtask, service))
         }
-
-        CommandAccessibilityService.instance?.let { service ->
-            val context = service.applicationContext
-            if (AppSettings.isVerboseTtsEnabled(context) && SAY_RE.find(subtask) == null) {
-                TtsHelper.speak(context, narrationFor(subtask, service))
-            }
-            // The pre-click tree dump used to run on EVERY click, whatever
-            // happened. It walks the entire node tree and writes a hundred-
-            // odd log lines, on the main thread, before each tap — which is
-            // exactly the main thread the microphone restart is posted to.
-            // It was added to catch a click that "succeeds" onto the wrong
-            // element; the screen-signature check now catches that class of
-            // bug for free, and the failure dump below still fires when
-            // something actually goes wrong.
-        }
-
-        for (attempt in 1..MAX_ATTEMPTS) {
-            ExecutionStatus.stepStarted(current, attempt)
-            Log.d(TAG, "executing (attempt $attempt): '$current'")
-
-            val service = CommandAccessibilityService.instance
-            val before = if (service != null && mustChangeScreen(current)) {
-                service.screenSignature()
-            } else null
-
-            lastResult = execute(current, askForCorrection)
-            Log.d(TAG, "result: ok=${lastResult.ok} msg=${lastResult.message}")
-
-            // A reported success that left the screen exactly as it was is
-            // not a success. Costs nothing — no model call, just a second
-            // look — and catches the whole class of "the tap landed
-            // somewhere harmless" bug that accessibility can't otherwise
-            // detect.
-            if (lastResult.ok && before != null && service != null) {
-                delay(SETTLE_MS)
-                val after = service.screenSignature()
-                if (after == before) {
-                    Log.d(TAG, "screen unchanged after '$current' — treating as a no-op")
-                    lastResult = ActionResult(
-                        false,
-                        "that didn't change anything on screen, so it probably missed",
-                    )
-                }
-            }
-
-            ExecutionStatus.stepResult(lastResult)
-            if (lastResult.ok) {
-                // It worked, so whatever we'd noted about this app may well
-                // be stale — an app update moves things, and old "don't try
-                // this" notes are worse than none.
-                service?.let { FailedActions.clear(it.applicationContext, it.currentPackage()) }
-                return lastResult
-            }
-
-            // Remember the miss so recovery doesn't propose it again.
-            service?.let {
-                FailedActions.remember(
-                    it.applicationContext, it.currentPackage(), current, lastResult.message
-                )
-            }
-            if (attempt == MAX_ATTEMPTS) break
-
-            val alt = GroqClient.replan(current, lastResult.message)
-            if (alt.isNullOrBlank()) {
-                Log.d(TAG, "groq had no alternative — stopping retries")
-                break
-            }
-            current = alt
-        }
-
-        CommandAccessibilityService.instance?.let { service ->
-            Log.d(TAG, "--- screen dump after failed '$subtask' (pkg=${service.currentPackage()}) ---")
-            service.dumpFullTreeForDebug().lines().forEach { Log.d(TAG, it) }
-            Log.d(TAG, "--- end screen dump ---")
-        }
-
-        CLICK_RE.find(subtask)?.let { m ->
-            val target = m.groupValues[1].trim()
-            val service = CommandAccessibilityService.instance ?: return lastResult
-            ExecutionStatus.stepStarted("Couldn't find '$target' — asking you to confirm", 1)
-            val heard = askForCorrection(
-                "I couldn't find $target. Say the name again, or spell it out for me."
+        val checkChange = service != null && mustChangeScreen(subtask) &&
+            REF_TYPE_RE.find(subtask) == null &&
+            (OPEN_APP_RE.find(subtask)?.let { resolveAppPackage(it.groupValues[1]) != service.currentPackage() } ?: true)
+        val before = if (checkChange) service?.screenSignature() else null
+        ExecutionStatus.stepStarted(subtask, 1)
+        var result = execute(subtask, askForCorrection)
+        if (result.ok && before != null) {
+            delay(SETTLE_MS)
+            if (service?.screenSignature() == before) result = ActionResult(
+                false, "action was accepted but no screen change was observed; inspect before repeating",
             )
-            if (heard.isNullOrBlank()) return lastResult
-
-            // People usually spell the name out when we mishear it, so run
-            // the reply through despell, then snap it to a real contact —
-            // a spelled name is often still slightly off from how it's
-            // actually saved ("prudvi sr digi" vs "Prudvi SR DIGI").
-            val despelled = despell(heard)
-            val correction = resolveContactName(service, despelled, askForCorrection)
-            Log.d(TAG, "retrying with corrected name: heard='$heard' -> '$correction'")
-
-            val ensured = ensureSearchable(service)
-            if (!ensured.ok) return ensured
-            val searchResult = service.typeInto("search", correction)
-            if (!searchResult.ok) return searchResult
-            delay(700)
-
-            // The corrected search can itself return several people — ask
-            // rather than guessing again after we already got it wrong once.
-            val candidates = service.findCandidates(correction)
-            val retryResult = if (candidates.size > 1) {
-                val chosen = askWhichOne(candidates, askForCorrection)
-                if (chosen != null) service.click(chosen.node) else resolveTap(service, correction)
-            } else {
-                resolveTap(service, correction)
-            }
-            ExecutionStatus.stepResult(retryResult)
-            return retryResult
         }
-
-        return lastResult
+        if (!result.ok && service != null) {
+            FailedActions.remember(service.applicationContext, service.currentPackage(), subtask, result.message)
+        }
+        ExecutionStatus.stepResult(result)
+        val context = service?.applicationContext ?: JarvisApplication.instance
+        val task = coroutineContext[TaskRun]
+        if (result.ok && context != null) task?.pendingSelector?.let {
+            LearnedActions.remember(context, it.packageName, it.goal, it.control, it.screen)
+        }
+        if (context != null && task != null) TaskJournal.step(context, task.usage.id, subtask, result)
+        return result
     }
 
-    /** Runs an ordered plan, stopping at the first subtask that still fails
-     * after retries (later subtasks usually assume earlier ones succeeded,
-     * e.g. "Click Alex" assumes the search actually found Alex).
-     *
-     * Returns a command the user gave instead of answering a mid-plan
-     * question, for the caller to run next — null when there is none. */
+    /** Execute locally, recover from fresh evidence, and return an explicit outcome. */
     suspend fun executePlan(
         subtasks: List<String>,
         goal: String,
         askForCorrection: suspend (String) -> String?,
-    ): String? {
+    ): PlanOutcome {
         // A plan that is only a question isn't a plan — it's the planner
         // saying it hasn't enough to go on. Asking and then acting on the
         // answer is what makes that a clarifying question rather than a
@@ -1714,7 +1582,7 @@ object ActionExecutor {
                     val reply = askForCorrection(question)
                     if (reply.isNullOrBlank()) {
                         ExecutionStatus.planFinished("No answer")
-                        return null
+                        return PlanOutcome(PlanState.NEEDS_INPUT)
                     }
                     ExecutionStatus.planFinished("Heard: $reply")
                     // Usually both halves go back, because an answer like
@@ -1727,13 +1595,20 @@ object ActionExecutor {
                     val replyIsCommand = COMMAND_VERBS.any {
                         Regex("\\b$it\\b").containsMatchIn(reply.lowercase())
                     }
-                    return if (replyIsCommand) reply else "$goal — to clarify: $reply"
+                    return PlanOutcome(PlanState.FOLLOW_UP,
+                        if (replyIsCommand) reply else "$goal — to clarify: $reply")
                 }
             }
         }
 
         val queue = ArrayDeque(subtasks)
         val done = mutableListOf<String>()
+        val observe = "__jarvis_observe_next_screen__"
+        fun enqueueRecovery(next: Recovery) {
+            queue.clear()
+            queue.addAll(next.steps)
+            if (next.steps.any { REF_CLICK_RE.matches(it) || REF_TYPE_RE.matches(it) }) queue.addLast(observe)
+        }
         var recoveries = 0
         var stepsRun = 0
         var lastDiagnosis: String? = null
@@ -1746,7 +1621,23 @@ object ActionExecutor {
                 }
 
                 val subtask = queue.removeFirst()
-                val result = executeWithRetry(subtask, askForCorrection)
+                if (subtask == observe) {
+                    val service = CommandAccessibilityService.instance ?: return giveUp("I lost access to the screen")
+                    val next = GroqClient.replanFromScreen(
+                        goal, done, "Observe the next screen", "The previous action succeeded. Verify completion or choose the next action.",
+                        screenContextForRecovery(service),
+                    )
+                    if (next.complete && next.steps.isEmpty()) break
+                    if (next.steps.isEmpty()) return giveUp("I couldn't verify the next step")
+                    enqueueRecovery(next)
+                    continue
+                }
+                val result = executeChecked(subtask, askForCorrection)
+                if (result.mayHaveCompleted) {
+                    ExecutionStatus.planFinished("Submission needs checking before retry")
+                    JarvisApplication.instance?.let { TtsHelper.speak(it, result.message) }
+                    return PlanOutcome(PlanState.NEEDS_INPUT)
+                }
                 if (result.ok) {
                     done.add(subtask)
                     // Settle time for screen transitions after a click
@@ -1759,6 +1650,10 @@ object ActionExecutor {
 
                 val service = CommandAccessibilityService.instance
                     ?: return giveUp("I lost access to the screen")
+
+                if (coroutineContext[TaskRun]?.usage?.budgetExceeded == true) {
+                    return giveUp("the per-task model call limit was reached")
+                }
 
                 // Tier 1: stop, look at where we've actually ended up, and
                 // re-plan the rest from there. The original plan was written
@@ -1786,10 +1681,13 @@ object ActionExecutor {
                         )
                         lastDiagnosis = why
                     }
+                    if (next.complete && next.steps.isEmpty()) {
+                        ExecutionStatus.planFinished("Done (verified from screen)")
+                        return PlanOutcome(PlanState.COMPLETED)
+                    }
                     if (next.steps.isNotEmpty()) {
                         Log.d(TAG, "recovery plan: ${next.steps}")
-                        queue.clear()
-                        queue.addAll(next.steps)
+                        enqueueRecovery(next)
                         continue
                     }
                     Log.d(TAG, "recovery produced no steps")
@@ -1814,7 +1712,7 @@ object ActionExecutor {
                     val h = hint.lowercase().trim()
                     if (CANCEL_PHRASES.any { it in h }) {
                         ExecutionStatus.planFinished("Cancelled")
-                        return null
+                        return PlanOutcome(PlanState.CANCELLED)
                     }
                     val guided = GroqClient.replanFromScreen(
                         goal = goal,
@@ -1826,8 +1724,7 @@ object ActionExecutor {
                     )
                     if (guided.steps.isNotEmpty()) {
                         Log.d(TAG, "plan from user guidance '$hint': ${guided.steps}")
-                        queue.clear()
-                        queue.addAll(guided.steps)
+                        enqueueRecovery(guided)
                         // Their guidance buys a fresh recovery budget: it's
                         // new information, not another blind guess.
                         recoveries = 0
@@ -1840,16 +1737,16 @@ object ActionExecutor {
             ExecutionStatus.planFinished(
                 if (abort.newCommand != null) "Switching to: ${abort.newCommand}" else "Cancelled"
             )
-            return abort.newCommand
+            return PlanOutcome(if (abort.newCommand != null) PlanState.FOLLOW_UP else PlanState.CANCELLED, abort.newCommand)
         }
         ExecutionStatus.planFinished("Done")
-        return null
+        return PlanOutcome(PlanState.COMPLETED)
     }
 
     /** Ends a plan out loud. Failing silently is the single most
      * un-assistant-like thing this can do: the user is left waiting on a
      * reply that never comes, with no idea it was even heard. */
-    private suspend fun giveUp(reason: String?): String? {
+    private suspend fun giveUp(reason: String?): PlanOutcome {
         ExecutionStatus.planFinished("Failed${if (reason != null) ": $reason" else ""}")
         CommandAccessibilityService.instance?.applicationContext?.let {
             TtsHelper.speak(
@@ -1858,6 +1755,6 @@ object ActionExecutor {
                 else "Sorry, I couldn't finish that one."
             )
         }
-        return null
+        return PlanOutcome(PlanState.FAILED)
     }
 }
